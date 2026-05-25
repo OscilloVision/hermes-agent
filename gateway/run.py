@@ -16233,6 +16233,60 @@ class GatewayRunner:
                     _names.append(_t.get("name") or "")
                 else:
                     _names.append(str(_t))
+
+            # Default delegation visibility (Discord): when the agent uses delegate_task,
+            # emit a compact audit into the same thread. This is NOT a user command; it's
+            # a baseline transparency feature.
+            try:
+                if source.platform == Platform.DISCORD and getattr(source, "thread_id", None):
+                    _adapter = self.adapters.get(source.platform)
+                    if _adapter and prev_tools:
+                        import json as _json
+                        for _tool in prev_tools:
+                            if not isinstance(_tool, dict):
+                                continue
+                            if (_tool.get("name") or "") != "delegate_task":
+                                continue
+                            _args_raw = _tool.get("arguments") or ""
+                            _res_raw = _tool.get("result") or ""
+
+                            _arg = None
+                            if isinstance(_args_raw, str) and _args_raw.strip():
+                                try:
+                                    _arg = _json.loads(_args_raw)
+                                except Exception:
+                                    _arg = None
+
+                            _lines: list[str] = ["[Council] delegate_task invoked"]
+                            if isinstance(_arg, dict):
+                                if _arg.get("goal"):
+                                    _lines.append(f"goal: {_arg.get('goal')}")
+                                if _arg.get("context"):
+                                    _ctx = str(_arg.get("context"))
+                                    _ctx = (_ctx[:600] + "…") if len(_ctx) > 600 else _ctx
+                                    _lines.append(f"context: {_ctx}")
+                                _tasks_val = _arg.get("tasks")
+                                if isinstance(_tasks_val, list):
+                                    _lines.append(f"tasks: {len(_tasks_val)}")
+
+                            if isinstance(_res_raw, str) and _res_raw.strip():
+                                _r = _res_raw.strip()
+                                _r = (_r[:1400] + "…") if len(_r) > 1400 else _r
+                                _lines.append("result:")
+                                _lines.append(_r)
+
+                            _msg = "\n".join(_lines)
+                            _meta = self._thread_metadata_for_source(source, event_message_id)
+                            safe_schedule_threadsafe(
+                                _adapter.send(source.chat_id, _msg, metadata=_meta),
+                                _loop_for_step,
+                                logger=logger,
+                                log_message="delegate_task visibility send scheduling error",
+                            )
+            except Exception:
+                # Never block the agent loop for visibility features.
+                pass
+
             safe_schedule_threadsafe(
                 _hooks_ref.emit("agent:step", {
                     "platform": source.platform.value if source.platform else "",
@@ -16241,6 +16295,9 @@ class GatewayRunner:
                     "iteration": iteration,
                     "tool_names": _names,
                     "tools": prev_tools,
+                    # Add routing metadata so hooks can post back into the same thread.
+                    "chat_id": getattr(source, "chat_id", None),
+                    "thread_id": getattr(source, "thread_id", None),
                 }),
                 _loop_for_step,
                 logger=logger,
