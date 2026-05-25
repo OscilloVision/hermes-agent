@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 from collections import defaultdict
 from typing import Callable, Dict, List, Optional, Any, Tuple
 
@@ -1479,6 +1480,54 @@ class DiscordAdapter(BasePlatformAdapter):
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error("[%s] Failed to send Discord message: %s", self.name, e, exc_info=True)
             return SendResult(success=False, error=str(e))
+
+    async def send_webhook(
+        self,
+        webhook_url: str,
+        content: str,
+        *,
+        thread_id: Optional[str] = None,
+    ) -> bool:
+        """Send a message via a Discord webhook.
+
+        Uses the webhook's configured name/avatar (persona icon).
+        If thread_id is provided, executes into that thread.
+        """
+        if not webhook_url or not webhook_url.strip():
+            return False
+
+        try:
+            import aiohttp
+
+            url = webhook_url.strip()
+            if thread_id:
+                parsed = urllib.parse.urlparse(url)
+                q = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+                q.append(("thread_id", str(thread_id)))
+                url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(q)))
+
+            payload = {
+                "content": self.format_message(content),
+                "allowed_mentions": {"parse": []},
+            }
+
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, json=payload) as resp:
+                    # Discord returns 204 No Content on success for webhook execute
+                    if resp.status in (200, 204):
+                        return True
+                    body = await resp.text()
+                    logger.warning(
+                        "[%s] Webhook send failed: status=%s body=%s",
+                        self.name,
+                        resp.status,
+                        (body[:500] + "") if len(body) > 500 else body,
+                    )
+                    return False
+        except Exception as e:
+            logger.warning("[%s] Webhook send exception: %s", self.name, e)
+            return False
 
     async def _send_to_forum(self, forum_channel: Any, content: str) -> SendResult:
         """Create a thread post in a forum channel with the message as starter content.

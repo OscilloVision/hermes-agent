@@ -16277,32 +16277,54 @@ class GatewayRunner:
 
                             _msg = "\n".join(_lines)
                             _meta = self._thread_metadata_for_source(source, event_message_id)
-                            safe_schedule_threadsafe(
-                                _adapter.send(source.chat_id, _msg, metadata=_meta),
-                                _loop_for_step,
-                                logger=logger,
-                                log_message="delegate_task visibility send scheduling error",
-                            )
+                            try:
+                                logger.info(
+                                    "delegate_task visibility: scheduling send chat=%s thread=%s meta=%s",
+                                    getattr(source, "chat_id", None),
+                                    getattr(source, "thread_id", None),
+                                    {k: _meta.get(k) for k in ("thread_id", "reply_to_message_id") if isinstance(_meta, dict) and k in _meta} if _meta else None,
+                                )
+                            except Exception:
+                                pass
+                            # Prefer persona webhook (icon/name) when configured.
+                            _wh = os.getenv("DISCORD_WEBHOOK_KAYE", "").strip()
+                            if _wh and hasattr(_adapter, "send_webhook"):
+                                safe_schedule_threadsafe(
+                                    _adapter.send_webhook(_wh, _msg, thread_id=str(getattr(source, "thread_id", "") or "")),
+                                    _loop_for_step,
+                                    logger=logger,
+                                    log_message="delegate_task visibility webhook scheduling error",
+                                )
+                            else:
+                                safe_schedule_threadsafe(
+                                    _adapter.send(source.chat_id, _msg, metadata=_meta),
+                                    _loop_for_step,
+                                    logger=logger,
+                                    log_message="delegate_task visibility send scheduling error",
+                                )
             except Exception:
                 # Never block the agent loop for visibility features.
                 pass
 
-            safe_schedule_threadsafe(
-                _hooks_ref.emit("agent:step", {
-                    "platform": source.platform.value if source.platform else "",
-                    "user_id": source.user_id,
-                    "session_id": session_id,
-                    "iteration": iteration,
-                    "tool_names": _names,
-                    "tools": prev_tools,
-                    # Add routing metadata so hooks can post back into the same thread.
-                    "chat_id": getattr(source, "chat_id", None),
-                    "thread_id": getattr(source, "thread_id", None),
-                }),
-                _loop_for_step,
-                logger=logger,
-                log_message="agent:step hook scheduling error",
-            )
+            # Only schedule agent:step hook emission when hooks exist.
+            # (step_callback itself must remain enabled for baseline transparency features.)
+            if _hooks_ref.loaded_hooks:
+                safe_schedule_threadsafe(
+                    _hooks_ref.emit("agent:step", {
+                        "platform": source.platform.value if source.platform else "",
+                        "user_id": source.user_id,
+                        "session_id": session_id,
+                        "iteration": iteration,
+                        "tool_names": _names,
+                        "tools": prev_tools,
+                        # Add routing metadata so hooks can post back into the same thread.
+                        "chat_id": getattr(source, "chat_id", None),
+                        "thread_id": getattr(source, "thread_id", None),
+                    }),
+                    _loop_for_step,
+                    logger=logger,
+                    log_message="agent:step hook scheduling error",
+                )
 
         # Bridge sync status_callback → async adapter.send for context pressure
         _status_adapter = self.adapters.get(source.platform)
@@ -16589,7 +16611,12 @@ class GatewayRunner:
             # Per-message state — callbacks and reasoning config change every
             # turn and must not be baked into the cached agent constructor.
             agent.tool_progress_callback = progress_callback if tool_progress_enabled else None
-            agent.step_callback = _step_callback_sync if _hooks_ref.loaded_hooks else None
+            # step_callback is used for BOTH:
+            #   (1) hook emission (agent:step) when user hooks are installed
+            #   (2) baseline transparency features (e.g., Discord delegate_task visibility)
+            # Do NOT gate step_callback on loaded hooks; otherwise visibility silently breaks
+            # when no hooks are configured.
+            agent.step_callback = _step_callback_sync
             agent.stream_delta_callback = _stream_delta_cb
             agent.interim_assistant_callback = _interim_assistant_cb if _want_interim_messages else None
             agent.status_callback = _status_callback_sync
